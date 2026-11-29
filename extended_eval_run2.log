@@ -1,0 +1,62 @@
+2026-09-30 15:45:35.617795: I tensorflow/core/util/port.cc:153] oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.
+2026-09-30 15:45:40.486409: I tensorflow/core/util/port.cc:153] oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.
+C:\Users\Wilson\AppData\Local\Programs\Python\Python313\Lib\site-packages\keras\src\export\tf2onnx_lib.py:8: FutureWarning: In the future `np.object` will be defined as the corresponding NumPy scalar.
+  if not hasattr(np, "object"):
+2026-09-30 15:45:45.361800: I tensorflow/core/platform/cpu_feature_guard.cc:210] This TensorFlow binary is optimized to use available CPU instructions in performance-critical operations.
+To enable the following instructions: SSE3 SSE4.1 SSE4.2 AVX AVX2 FMA, in other operations, rebuild TensorFlow with the appropriate compiler flags.
+Loading model: Global_Tillage_DualHead_Final.h5
+Evaluating on 162 test patches across 11 batches (full set, no subsampling).
+  Batch 1/11 processed (16 patches)
+  Batch 2/11 processed (16 patches)
+  Batch 3/11 processed (16 patches)
+  Batch 4/11 processed (16 patches)
+  Batch 5/11 processed (16 patches)
+  Batch 6/11 processed (16 patches)
+  Batch 7/11 processed (16 patches)
+  Batch 8/11 processed (16 patches)
+  Batch 9/11 processed (16 patches)
+  Batch 10/11 processed (16 patches)
+  Batch 11/11 processed (2 patches)
+
+==========================================================================================
+ITEM 1: EMPTY-PIXEL CHECK
+==========================================================================================
+Total test pixels: 663,552
+Empty pixels (true label proportions sum < 1e-06): 204,474 (30.8151% of all test pixels)
+argmax class assigned to these pixels by test_evaluation.py's np.argmax(true_seg, axis=-1) logic:
+  Conservation (class index 0): 204,474 pixels (100.00% of empty pixels)
+
+==========================================================================================
+ITEM 2: FULL vs. EMPTY-PIXEL-EXCLUDED TEST EVALUATION
+==========================================================================================
+       class  precision_full  precision_excl_empty  recall_full  recall_excl_empty  f1_full  f1_excl_empty  iou_full  iou_excl_empty  roc_auc_full  roc_auc_excl_empty  pr_auc_full  pr_auc_excl_empty  pixel_share_full  pixel_share_excl_empty
+Conservation          0.6459                0.0718       0.7434             0.8483   0.6912         0.1325    0.5281          0.0709        0.8218              0.8095       0.6082             0.0538            0.3201                  0.0172
+Conventional          0.4820                0.6264       0.4264             0.4264   0.4525         0.5074    0.2924          0.3399        0.6861              0.7217       0.4236             0.5639            0.1992                  0.2880
+ Traditional          0.8071                0.8841       0.7645             0.7645   0.7852         0.8200    0.6464          0.6949        0.8414              0.8032       0.8126             0.8836            0.4807                  0.6948
+
+Overall pixel accuracy -- full: 0.6904   empty-excluded: 0.6686
+Mean IoU               -- full: 0.4890   empty-excluded: 0.3686
+
+Saved empty_pixel_comparison_results.csv
+
+==========================================================================================
+ITEM 4: BOUNDARY-RISK SENSITIVITY (empty-pixel-excluded baseline)
+==========================================================================================
+Test patches flagged boundary_risk=True: 26 / 162
+       class  f1_empty_excluded  f1_empty_and_boundary_excluded  f1_change
+Conservation             0.1325                          0.0859    -0.0465
+Conventional             0.5074                          0.5345     0.0271
+ Traditional             0.8200                          0.8181    -0.0019
+
+Mean IoU -- empty-excluded: 0.3686   empty+boundary-excluded: 0.3673
+
+Saved boundary_risk_sensitivity_results.csv
+
+==========================================================================================
+ITEM 6: SAVING FIGURES (empty-pixel-excluded)
+==========================================================================================
+Saved Test_PerClass_ROC_Curves.png
+Saved Test_PerClass_PR_Curves.png
+Saved Test_Normalized_Confusion_Matrix.png
+
+Done.

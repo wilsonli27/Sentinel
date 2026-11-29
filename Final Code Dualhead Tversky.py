@@ -1,11 +1,12 @@
 import os
+import time
 import cv2
 import numpy as np
 import rasterio
 import tensorflow as tf
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import Conv2D, BatchNormalization, Dropout, Input, MaxPooling2D, UpSampling2D, Concatenate, GlobalAveragePooling2D, Dense
-from tensorflow.keras.callbacks import ReduceLROnPlateau, EarlyStopping
+from tensorflow.keras.callbacks import ReduceLROnPlateau, EarlyStopping, ModelCheckpoint
 from tensorflow.keras.regularizers import l2
 from tensorflow.keras.applications import ResNet50
 import tensorflow.keras.backend as K
@@ -74,53 +75,96 @@ class DualHeadPatchGenerator(tf.keras.utils.Sequence):
         self.tiff_files = [os.path.join(tiff_dir, f) for f in os.listdir(tiff_dir) if f.endswith('.tif')]
 
     def __len__(self):
-        return self.steps_per_epoch
+        if self.is_training:
+            return self.steps_per_epoch
+        # Deterministic mode (validation/test): one full pass over every file per epoch.
+        return int(np.ceil(len(self.tiff_files) / self.batch_size))
 
     def __getitem__(self, idx):
+        if not self.is_training:
+            return self._get_deterministic_batch(idx)
+
         batch_x = np.zeros((self.batch_size, self.patch_size, self.patch_size, 13), dtype=np.float32)
         batch_y_seg = np.zeros((self.batch_size, self.patch_size, self.patch_size, 3), dtype=np.float32)
         batch_y_reg = np.zeros((self.batch_size, 3), dtype=np.float32) # New target for the R2 Head
-        
+
         b = 0
         while b < self.batch_size:
             file_path = np.random.choice(self.tiff_files)
             with rasterio.open(file_path) as src:
-                data = src.read() 
-                data = np.transpose(data, (1, 2, 0)) 
+                data = src.read()
+                data = np.transpose(data, (1, 2, 0))
                 data = np.nan_to_num(data, nan=0.0)
-                
+
                 h, w, _ = data.shape
-                if h < self.patch_size or w < self.patch_size: continue 
-                
+                if h < self.patch_size or w < self.patch_size: continue
+
                 start_y = (h - self.patch_size) // 2
                 start_x = (w - self.patch_size) // 2
                 data_cropped = data[start_y:start_y+self.patch_size, start_x:start_x+self.patch_size, :]
-                
+
                 X_patch = data_cropped[:, :, :13].astype(np.float32)
                 Y_patch = data_cropped[:, :, 13:16].astype(np.float32)
-                
-                if np.all(X_patch[:, :, :10] == 0.0): continue 
-                
-                X_patch[:, :, :10] /= 10000.0   
-                X_patch[:, :, 10:12] /= 30000.0 
-                
+
+                if np.all(X_patch[:, :, :10] == 0.0): continue
+
+                X_patch[:, :, :10] /= 10000.0
+                X_patch[:, :, 10:12] /= 30000.0
+
                 if self.is_training:
                     if np.random.rand() > 0.5: X_patch = np.flip(X_patch, axis=1); Y_patch = np.flip(Y_patch, axis=1)
                     if np.random.rand() > 0.5: X_patch = np.flip(X_patch, axis=0); Y_patch = np.flip(Y_patch, axis=0)
                     k_rot = np.random.randint(0, 4)
                     X_patch = np.rot90(X_patch, k_rot, axes=(0, 1)); Y_patch = np.rot90(Y_patch, k_rot, axes=(0, 1))
-                
+
                 ndvi = X_patch[:, :, 7]
                 cropland_mask = (ndvi > -0.1) & (ndvi < 0.8)
                 cropland_mask = np.expand_dims(cropland_mask, axis=-1)
                 X_patch = X_patch * cropland_mask
-                
+
                 batch_x[b] = X_patch
                 batch_y_seg[b] = Y_patch
                 batch_y_reg[b] = np.mean(Y_patch, axis=(0, 1)) # Collapse the 64x64 into 3 exact fractional averages
                 b += 1
-                
+
         # Return a dictionary targeting both neural heads
+        return batch_x, {'seg_output': batch_y_seg, 'reg_output': batch_y_reg}
+
+    def _get_deterministic_batch(self, idx):
+        # One sequential slice through the fixed file list -- every file visited
+        # exactly once per epoch, no resampling, no augmentation (mirrors
+        # InferencePatchGenerator in "Generate Visuals.py").
+        batch_files = self.tiff_files[idx * self.batch_size:(idx + 1) * self.batch_size]
+        batch_x = np.zeros((len(batch_files), self.patch_size, self.patch_size, 13), dtype=np.float32)
+        batch_y_seg = np.zeros((len(batch_files), self.patch_size, self.patch_size, 3), dtype=np.float32)
+        batch_y_reg = np.zeros((len(batch_files), 3), dtype=np.float32)
+
+        for b, file_path in enumerate(batch_files):
+            with rasterio.open(file_path) as src:
+                data = src.read()
+                data = np.transpose(data, (1, 2, 0))
+                data = np.nan_to_num(data, nan=0.0)
+
+                h, w, _ = data.shape
+                start_y = (h - self.patch_size) // 2
+                start_x = (w - self.patch_size) // 2
+                data_cropped = data[start_y:start_y+self.patch_size, start_x:start_x+self.patch_size, :]
+
+                X_patch = data_cropped[:, :, :13].astype(np.float32)
+                Y_patch = data_cropped[:, :, 13:16].astype(np.float32)
+
+                X_patch[:, :, :10] /= 10000.0
+                X_patch[:, :, 10:12] /= 30000.0
+
+                ndvi = X_patch[:, :, 7]
+                cropland_mask = (ndvi > -0.1) & (ndvi < 0.8)
+                cropland_mask = np.expand_dims(cropland_mask, axis=-1)
+                X_patch = X_patch * cropland_mask
+
+                batch_x[b] = X_patch
+                batch_y_seg[b] = Y_patch
+                batch_y_reg[b] = np.mean(Y_patch, axis=(0, 1))
+
         return batch_x, {'seg_output': batch_y_seg, 'reg_output': batch_y_reg}
 
 def build_dual_head_resnet50(input_shape=(PATCH_SIZE, PATCH_SIZE, 13)):
@@ -217,22 +261,47 @@ def plot_dual_history(history):
     print("✓ Saved Training_History_DualHead.png")
     plt.close()
 
+class EpochTimeLogger(tf.keras.callbacks.Callback):
+    def on_train_begin(self, logs=None):
+        self.train_start = time.time()
+
+    def on_epoch_begin(self, epoch, logs=None):
+        self.epoch_start = time.time()
+
+    def on_epoch_end(self, epoch, logs=None):
+        logs = logs or {}
+        epoch_time = time.time() - self.epoch_start
+        cumulative = time.time() - self.train_start
+        print(
+            f"[Epoch {epoch + 1}] time={epoch_time:.1f}s "
+            f"cumulative={cumulative / 60:.2f}min "
+            f"loss={logs.get('loss'):.4f} val_loss={logs.get('val_loss'):.4f}"
+        )
+
 if __name__ == "__main__":
     train_gen = DualHeadPatchGenerator(TRAIN_DIR, BATCH_SIZE, PATCH_SIZE, STEPS_PER_EPOCH, is_training=True)
-    val_gen = DualHeadPatchGenerator(VAL_DIR, BATCH_SIZE, PATCH_SIZE, steps_per_epoch=50, is_training=False)
+    val_gen = DualHeadPatchGenerator(VAL_DIR, BATCH_SIZE, PATCH_SIZE, is_training=False)
     
     model = build_dual_head_resnet50()
     
     # The monitor variable must target the combined primary metric
     lr_scheduler = ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=1e-6, verbose=1)
     early_stop = EarlyStopping(monitor='val_loss', patience=15, restore_best_weights=True, verbose=1)
-    
+    checkpoint = ModelCheckpoint(
+        "Global_Tillage_DualHead_RETRAIN.h5",
+        monitor='val_loss',
+        mode='min',
+        save_best_only=True,
+        verbose=1
+    )
+    epoch_logger = EpochTimeLogger()
+
     print(f"\n🚀 Commencing Dual-Head Training Run ({EPOCHS} Epochs)...")
     history = model.fit(
-        train_gen, 
-        validation_data=val_gen, 
-        epochs=EPOCHS, 
-        callbacks=[lr_scheduler, early_stop]
+        train_gen,
+        validation_data=val_gen,
+        epochs=EPOCHS,
+        callbacks=[lr_scheduler, early_stop, checkpoint, epoch_logger]
     )
     
     model.save("Global_Tillage_DualHead_Final.h5")
