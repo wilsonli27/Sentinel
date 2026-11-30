@@ -58,6 +58,14 @@ PATCH_SIZE = 64
 STEPS_PER_EPOCH = 150
 EPOCHS = 75
 
+# [r2 RES] --res switches ONLY the data folders and the patch size.
+# 500 m patches are built from the 250 m ones by make_500m.py (same IDs, same split).
+BASE_DIR_500M = r"D:\Users\Wilson\Downloads\Sentinel\image_cnn\Dataset_Split_500m"
+RES_CONFIG = {
+    250: dict(base_dir=BASE_DIR, patch_size=64),
+    500: dict(base_dir=BASE_DIR_500M, patch_size=32),
+}
+
 CLASSES = ['Conservational', 'Conventional', 'Traditional']
 
 # [r1 MASK] valid-pixel threshold: sum of the 3 label bands (NaN -> 0) must exceed this.
@@ -288,11 +296,32 @@ class DualHeadPatchGenerator(tf.keras.utils.Sequence):
         return batch_x, {'seg_output': batch_y_seg, 'reg_output': batch_y_reg}
 
 
-def build_dual_head_resnet50(input_shape=(PATCH_SIZE, PATCH_SIZE, 13)):
+class SegOnlyTargets(tf.keras.utils.Sequence):
+    """[r2 HEAD] Wraps an unchanged DualHeadPatchGenerator for the single-head model:
+    yields (x, y['seg_output']) and drops the regression target. Same batches,
+    same order, same randomness (it just calls the wrapped generator)."""
+    def __init__(self, gen, **kwargs):
+        super().__init__(**kwargs)
+        self.gen = gen
+
+    def __len__(self):
+        return len(self.gen)
+
+    def __getitem__(self, idx):
+        x, y = self.gen[idx]
+        return x, y['seg_output']
+
+
+def build_dual_head_resnet50(input_shape=(PATCH_SIZE, PATCH_SIZE, 13), head='dual'):
+    """head='dual' (default, original model) or 'single' ([r2 HEAD] segmentation
+    head only: no regression head, no 0.5*MAE term; everything else identical)."""
+    if head not in ('dual', 'single'):
+        raise ValueError(f"head must be 'dual' or 'single', got {head!r}")
     inputs = Input(shape=input_shape)
 
     adapter = Conv2D(3, (1, 1), padding='same', use_bias=False, name='channel_adapter')(inputs)
-    resnet_base = ResNet50(include_top=False, weights='imagenet', input_shape=(PATCH_SIZE, PATCH_SIZE, 3))
+    # [r2 RES] ResNet input follows input_shape (was hard-wired to the global PATCH_SIZE)
+    resnet_base = ResNet50(include_top=False, weights='imagenet', input_shape=(input_shape[0], input_shape[1], 3))
 
     skip_layer_names = ["conv1_relu", "conv2_block3_out", "conv3_block4_out", "conv4_block6_out", "conv5_block3_out"]
     resnet_outputs = [resnet_base.get_layer(name).output for name in skip_layer_names]
@@ -327,6 +356,16 @@ def build_dual_head_resnet50(input_shape=(PATCH_SIZE, PATCH_SIZE, 13)):
     c10 = BatchNormalization()(c10)
 
     outputs_seg = Conv2D(3, (1, 1), activation='softmax', name='seg_output')(c10)
+
+    if head == 'single':
+        # [r2 HEAD] same encoder/decoder, same masked Focal Tversky, same optimizer.
+        model = Model(inputs=inputs, outputs=outputs_seg)
+        model.compile(
+            optimizer=tf.keras.optimizers.Adam(learning_rate=0.0002),
+            loss=focal_tversky_loss(alpha=0.3, beta=0.7),
+            metrics=[CustomMeanIoU(), MaskedCategoricalAccuracy(name='accuracy')],
+        )
+        return model
 
     # --- HEAD 2: REGRESSION (The Fraction Calculator) ---
     # Tap directly into the ResNet bottleneck (b1) before it gets upsampled
@@ -366,9 +405,12 @@ def plot_dual_history(history, out_path="Training_History_DualHead.png"):
     axes[0].grid(True, linestyle='--', alpha=0.6)
 
     # Plot 2: Regression MAE Loss
-    axes[1].plot(history.history['reg_output_mae'], label='Reg Train MAE', color='purple')
-    axes[1].plot(history.history['val_reg_output_mae'], label='Reg Val MAE', color='magenta')
-    axes[1].set_title('Fractional Error (R-Squared Driver)')
+    if 'reg_output_mae' in history.history:
+        axes[1].plot(history.history['reg_output_mae'], label='Reg Train MAE', color='purple')
+        axes[1].plot(history.history['val_reg_output_mae'], label='Reg Val MAE', color='magenta')
+        axes[1].set_title('Fractional Error (R-Squared Driver)')
+    else:
+        axes[1].set_title('No regression head (--head single)')  # [r2 HEAD]
     axes[1].legend()
     axes[1].grid(True, linestyle='--', alpha=0.6)
 
@@ -408,19 +450,26 @@ class EpochTimeLogger(tf.keras.callbacks.Callback):
 # [r1 MASK] masked evaluation (numpy) -- identical for train / val / test
 # ---------------------------------------------------------------------------
 def collect_predictions(model, gen):
-    """Full deterministic pass. Returns true_seg (N,H,W,3), seg_pred (N,H,W,3), reg_pred (N,3), filenames."""
+    """Full deterministic pass. Returns true_seg (N,H,W,3), seg_pred (N,H,W,3), reg_pred (N,3)
+    or None for a single-head model, filenames."""
     ts, sp, rp = [], [], []
     for i in range(len(gen)):
         X, Y = gen[i]
-        seg_pred, reg_pred = model.predict(X, verbose=0)
-        ts.append(Y['seg_output']); sp.append(seg_pred); rp.append(reg_pred)
-    return (np.concatenate(ts), np.concatenate(sp), np.concatenate(rp),
+        pred = model.predict(X, verbose=0)
+        if isinstance(pred, (list, tuple)):
+            seg_pred, reg_pred = pred
+            rp.append(reg_pred)
+        else:                       # [r2 HEAD] single-head model
+            seg_pred = pred
+        ts.append(Y['seg_output']); sp.append(seg_pred)
+    return (np.concatenate(ts), np.concatenate(sp), np.concatenate(rp) if rp else None,
             [os.path.basename(f) for f in gen.tiff_files])
 
 
 def masked_test_metrics(true_seg, seg_pred, reg_pred, n_classes=3):
     """All pixel metrics over valid pixels only; regression MAE over patches with
-    >= 1 valid pixel, against the class share among valid pixels."""
+    >= 1 valid pixel, against the class share among valid pixels.
+    reg_pred=None (single head) -> the reg_* fields are omitted."""
     from sklearn.metrics import (precision_score, recall_score, f1_score, roc_auc_score,
                                  average_precision_score, accuracy_score, confusion_matrix)
     y = np.nan_to_num(np.asarray(true_seg, dtype=np.float64), nan=0.0)
@@ -463,6 +512,9 @@ def masked_test_metrics(true_seg, seg_pred, reg_pred, n_classes=3):
     out['roc_auc'] = roc
     out['pr_auc'] = pr
     out['class_share_valid_pixels'] = [float((yt == c).mean()) if yt.size else float('nan') for c in labels]
+    out['classes'] = CLASSES
+    if reg_pred is None:            # [r2 HEAD] no regression head -> no reg_* fields
+        return out
 
     # Regression: class share among valid pixels, zero-valid patches dropped
     counts = (y * valid[..., None]).sum(axis=(1, 2))          # (N,3)
@@ -487,11 +539,15 @@ def _git_commit():
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Dual-head ResNet-50 U-Net, masked Focal Tversky (r1)")
+    p = argparse.ArgumentParser(description="ResNet-50 U-Net, masked Focal Tversky (dual or single head)")
     p.add_argument('--seed', type=int, default=None,
                    help='calls tf.keras.utils.set_random_seed(seed) (Python, NumPy, TF). Split is unaffected.')
+    p.add_argument('--head', choices=['dual', 'single'], default='dual',
+                   help="[r2 HEAD] 'single' = segmentation head only (no regression head, no 0.5*MAE term)")
+    p.add_argument('--res', type=int, choices=[250, 500], default=250,
+                   help='[r2 RES] 500 -> image_cnn/Dataset_Split_500m folders and patch size 32. Nothing else changes.')
     p.add_argument('--out_dir', default=None,
-                   help='output folder (default results_v2/dual_250_seed<seed>). Must not already contain results.')
+                   help='output folder (default results_v2/<head>_<res>_seed<seed>). Must not already contain results.')
     p.add_argument('--dry_run', action='store_true',
                    help='pipeline check only: runs 1 epoch instead of EPOCHS. Hyperparameters otherwise unchanged.')
     return p.parse_args(argv)
@@ -505,18 +561,32 @@ def main(argv=None):
     else:
         print("No --seed given: running unseeded (original behaviour).")
 
-    out_dir = args.out_dir or os.path.join("results_v2", f"dual_250_seed{args.seed if args.seed is not None else 'none'}")
+    # [r2 RES] the only things --res changes: the three data folders and the patch size
+    cfg = RES_CONFIG[args.res]
+    patch_size = cfg['patch_size']
+    train_dir, val_dir, test_dir = (os.path.join(cfg['base_dir'], s) for s in ('train', 'val', 'test'))
+    for d in (train_dir, val_dir, test_dir):
+        if not os.path.isdir(d):
+            sys.exit(f"Data folder missing: {d}" + (" (run make_500m.py first)" if args.res == 500 else ""))
+
+    seed_tag = args.seed if args.seed is not None else 'none'
+    out_dir = args.out_dir or os.path.join("results_v2", f"{args.head}_{args.res}_seed{seed_tag}")
     # [r1 IO] never overwrite existing results
     if os.path.isdir(out_dir) and os.listdir(out_dir):
         sys.exit(f"Refusing to run: {out_dir} already exists and is not empty.")
     os.makedirs(out_dir, exist_ok=True)
     epochs = 1 if args.dry_run else EPOCHS
-    print(f"Output dir: {out_dir} | epochs={epochs}{' (DRY RUN)' if args.dry_run else ''}", flush=True)
+    print(f"Output dir: {out_dir} | head={args.head} | res={args.res} m (patch {patch_size}) | "
+          f"epochs={epochs}{' (DRY RUN)' if args.dry_run else ''}", flush=True)
 
-    train_gen = DualHeadPatchGenerator(TRAIN_DIR, BATCH_SIZE, PATCH_SIZE, STEPS_PER_EPOCH, is_training=True)
-    val_gen = DualHeadPatchGenerator(VAL_DIR, BATCH_SIZE, PATCH_SIZE, is_training=False)
+    train_gen = DualHeadPatchGenerator(train_dir, BATCH_SIZE, patch_size, STEPS_PER_EPOCH, is_training=True)
+    val_gen = DualHeadPatchGenerator(val_dir, BATCH_SIZE, patch_size, is_training=False)
+    if args.head == 'single':      # [r2 HEAD] feed only the segmentation target
+        fit_train, fit_val = SegOnlyTargets(train_gen), SegOnlyTargets(val_gen)
+    else:
+        fit_train, fit_val = train_gen, val_gen
 
-    model = build_dual_head_resnet50()
+    model = build_dual_head_resnet50(input_shape=(patch_size, patch_size, 13), head=args.head)
 
     best_path = os.path.join(out_dir, "best_model.h5")
     # The monitor variable must target the combined primary metric
@@ -526,11 +596,11 @@ def main(argv=None):
     epoch_logger = EpochTimeLogger()
     csv_logger = CSVLogger(os.path.join(out_dir, "history.csv"))  # [r1 IO]
 
-    print(f"\n🚀 Commencing Dual-Head Training Run ({epochs} Epochs)...", flush=True)
+    print(f"\n🚀 Commencing {args.head.title()}-Head Training Run ({epochs} Epochs)...", flush=True)
     t0 = time.time()
     history = model.fit(
-        train_gen,
-        validation_data=val_gen,
+        fit_train,
+        validation_data=fit_val,
         epochs=epochs,
         callbacks=[lr_scheduler, early_stop, checkpoint, epoch_logger, csv_logger],
         verbose=2,  # [r1 IO] one line per epoch in the log file (display only)
@@ -539,6 +609,15 @@ def main(argv=None):
 
     model.save(os.path.join(out_dir, "final_model.h5"))
     h = {k: [float(v) for v in vals] for k, vals in history.history.items()}
+    if args.head == 'single':
+        # [r2 HEAD] single-output Keras models log 'mean_iou' etc. without the output-name
+        # prefix; add the prefixed names so history/metrics keys match the dual runs.
+        for k in list(h):
+            is_val = k.startswith('val_')
+            base = k[4:] if is_val else k
+            if base in ('loss', 'mean_iou', 'accuracy'):
+                h[('val_' if is_val else '') + 'seg_output_' + base] = h[k]
+        history.history = h
     with open(os.path.join(out_dir, "history.json"), "w") as f:
         json.dump(h, f, indent=1)
     plot_dual_history(history, os.path.join(out_dir, "Training_History_DualHead.png"))
@@ -546,6 +625,9 @@ def main(argv=None):
     best_idx = int(np.argmin(h['val_loss']))
     metrics = {
         'seed': args.seed,
+        'head': args.head,          # [r2] run identity (absent in dual_250_seed42 -> dual, 250)
+        'res': args.res,
+        'patch_size': patch_size,
         'dry_run': args.dry_run,
         'git_commit': _git_commit(),
         'epochs_run': len(h['val_loss']),
@@ -557,22 +639,25 @@ def main(argv=None):
         'best_epoch_train_mean_iou': h['seg_output_mean_iou'][best_idx],
         'best_epoch_val_mean_iou': h['val_seg_output_mean_iou'][best_idx],
         'notes': ('final_* = last epoch in Keras history; train IoU there is the running mean over the '
-                  'epoch\'s augmented random batches. eval_best_model = one deterministic full pass per '
+                  "epoch's augmented random batches. eval_best_model = one deterministic full pass per "
                   'split with best_model.h5 weights, all metrics masked.'),
     }
-    with open(os.path.join(out_dir, "metrics.json"), "w") as f:
-        json.dump(metrics, f, indent=1)   # write early so a crash in eval keeps the training numbers
+    # [r2 IO] training numbers go to metrics_partial.json first; metrics.json is written only
+    # after evaluation has finished, so "metrics.json exists" means the run is complete.
+    with open(os.path.join(out_dir, "metrics_partial.json"), "w") as f:
+        json.dump(metrics, f, indent=1)
 
     # Masked evaluation of the best checkpoint, identical for every split
     best_model = tf.keras.models.load_model(best_path, compile=False)
     metrics['eval_best_model'] = {}
-    for split, d in [('train', TRAIN_DIR), ('val', VAL_DIR), ('test', TEST_DIR)]:
-        gen = DualHeadPatchGenerator(d, BATCH_SIZE, PATCH_SIZE, is_training=False)
+    for split, d in [('train', train_dir), ('val', val_dir), ('test', test_dir)]:
+        gen = DualHeadPatchGenerator(d, BATCH_SIZE, patch_size, is_training=False)
         true_seg, seg_pred, reg_pred, _ = collect_predictions(best_model, gen)
         metrics['eval_best_model'][split] = masked_test_metrics(true_seg, seg_pred, reg_pred)
         m = metrics['eval_best_model'][split]
+        reg_txt = f" | reg MAE {m['reg_mae']:.4f}" if 'reg_mae' in m else ""
         print(f"[eval {split}] masked {m['pct_masked_pixels']:.2f}% | mIoU {m['mean_iou']:.4f} | "
-              f"F1 {np.round(m['f1'], 4).tolist()} | reg MAE {m['reg_mae']:.4f}", flush=True)
+              f"F1 {np.round(m['f1'], 4).tolist()}{reg_txt}", flush=True)
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:
         json.dump(metrics, f, indent=1)
     print(f"\n✅ Done. Results in {out_dir}", flush=True)
