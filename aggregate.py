@@ -10,6 +10,11 @@ Sections
      with the individual seed values listed.
   2. Dual vs single head (seed 42, 250 m): gap = dual - single, with the dual
      seed sd printed next to each gap.
+  2b. Dual vs single, mean +- sd over seeds (250 m): each head's n, mean and sd,
+     the difference of means (dual - single), and the per-seed difference for
+     every seed that exists for both heads.
+     Sections 2 and 2b leave out best_val_loss: the dual loss includes the
+     0.5*MAE regression term and the single loss does not, so they are not comparable.
   3. 250 m vs 500 m (dual, seed 42): gap = 500 - 250 (dual seed sd alongside).
   4. Train - val IoU gap per run.
 
@@ -35,6 +40,10 @@ CLASSES = ['Conservational', 'Conventional', 'Traditional']
 PER_CLASS = ['f1', 'precision', 'recall', 'iou', 'roc_auc', 'pr_auc', 'reg_mae_per_class']
 SCALAR_EVAL = ['mean_iou', 'macro_f1', 'accuracy', 'reg_mae']
 SCALAR_HIST = ['final_train_mean_iou', 'final_val_mean_iou', 'best_epoch_val_mean_iou', 'best_epoch', 'best_val_loss']
+# dual loss = FocalTversky + 0.5*MAE, single loss = FocalTversky only -> not comparable across heads
+NOT_ACROSS_HEADS = {'best_val_loss [history]'}
+HEAD_NOTE = ("best_val_loss is left out of the dual-vs-single comparisons: the dual loss includes the "
+             "0.5*MAE regression term and the single loss does not, so the two are not comparable.")
 
 
 def load_runs(include_dry, results_dir=RESULTS):
@@ -73,10 +82,27 @@ def fmt(v, nd=4):
     return "n/a" if v is None or (isinstance(v, float) and np.isnan(v)) else f"{v:.{nd}f}"
 
 
-def section(title, df, lines):
+def seed_wide(runs, tables):
+    """Runs of one configuration -> wide table: metric, class, seed<k>..., n, mean, sd (ddof=1)."""
+    wide = None
+    for r in sorted(runs, key=lambda r: (r['seed'] is None, r['seed'])):
+        t = tables[r['name']].rename(columns={'value': f"seed{r['seed']}"})
+        wide = t if wide is None else wide.merge(t, on=['metric', 'class'], how='outer')
+    seed_cols = [c for c in wide.columns if c.startswith('seed')]
+    vals = wide[seed_cols].astype(float)
+    wide['n'] = vals.notna().sum(1)
+    wide['mean'] = vals.mean(1)
+    wide['sd'] = vals.std(1, ddof=1)       # NaN when n < 2
+    return wide, seed_cols
+
+
+def section(title, df, lines, note=None):
     bar = "=" * 100
     print(f"\n{bar}\n{title}\n{bar}")
     lines.append(f"\n## {title}\n")
+    if note:
+        print(f"  Note: {note}")
+        lines.append(f"_Note: {note}_\n")
     if df is None or df.empty:
         print("  (no runs available for this comparison yet)")
         lines.append("_No runs available for this comparison yet._\n")
@@ -108,15 +134,8 @@ def main():
     s1 = None
     sd_lookup = {}
     if dual:
-        wide = None
-        for r in sorted(dual, key=lambda r: (r['seed'] is None, r['seed'])):
-            t = tables[r['name']].rename(columns={'value': f"seed{r['seed']}"})
-            wide = t if wide is None else wide.merge(t, on=['metric', 'class'], how='outer')
-        seed_cols = [c for c in wide.columns if c.startswith('seed')]
+        wide, seed_cols = seed_wide(dual, tables)
         vals = wide[seed_cols].astype(float)
-        wide['n'] = vals.notna().sum(1)
-        wide['mean'] = vals.mean(1)
-        wide['sd'] = vals.std(1, ddof=1)       # NaN when n < 2
         sd_lookup = {(a, b): s for a, b, s in zip(wide['metric'], wide['class'], wide['sd'])}
         s1 = pd.DataFrame({
             'metric': wide['metric'], 'class': wide['class'], 'n': wide['n'],
@@ -147,8 +166,35 @@ def main():
 
     s2 = compare(pick('dual', 250), pick('single', 250), 'dual', 'single', 'dual - single')
     if s2 is not None:
+        s2 = s2[~s2['metric'].isin(NOT_ACROSS_HEADS)].reset_index(drop=True)
         s2.to_csv(os.path.join(args.out_dir, f"2_dual_vs_single_{args.split}.csv"), index=False)
-    section(f"2. Dual vs single head (seed 42, 250 m; gap with dual seed sd) ({args.split})", s2, lines)
+    section(f"2. Dual vs single head (seed 42, 250 m; gap with dual seed sd) ({args.split})", s2, lines,
+            note=HEAD_NOTE)
+
+    # ---- 2b. dual vs single, mean +- sd over seeds (250 m) ------------------------------
+    single = [r for r in runs if r['head'] == 'single' and r['res'] == 250]
+    s2b = None
+    if dual and single:
+        wd, cd = seed_wide(dual, tables)
+        ws, cs = seed_wide(single, tables)
+        t = wd.merge(ws, on=['metric', 'class'], how='outer', suffixes=('_dual', '_single'))
+        t = t[~t['metric'].isin(NOT_ACROSS_HEADS)].reset_index(drop=True)
+        diff_means = t['mean_dual'] - t['mean_single']
+        s2b = pd.DataFrame({
+            'metric': t['metric'], 'class': t['class'],
+            'dual_n': t['n_dual'].fillna(0).astype(int), 'dual_mean': t['mean_dual'].map(fmt),
+            'dual_sd': t['sd_dual'].map(fmt),
+            'single_n': t['n_single'].fillna(0).astype(int), 'single_mean': t['mean_single'].map(fmt),
+            'single_sd': t['sd_single'].map(fmt),
+            'diff_means (dual - single)': diff_means.map(fmt),
+        })
+        shared = [c for c in cd if c in cs]   # cd is already in seed order
+        for c in shared:   # per-seed difference, only for seeds run with both heads
+            s2b[f"{c} diff"] = (t[f"{c}_dual"].astype(float) - t[f"{c}_single"].astype(float)).map(fmt)
+        s2b.to_csv(os.path.join(args.out_dir, f"2b_dual_vs_single_seeds_{args.split}.csv"), index=False)
+    section(f"2b. Dual vs single, mean +- sd over seeds (250 m) ({args.split})", s2b, lines,
+            note=HEAD_NOTE + " sd is the sample sd over seeds (n/a when n < 2). Per-seed diff columns "
+                 "= dual - single for seeds that exist for both heads.")
 
     s3 = compare(pick('dual', 250), pick('dual', 500), '250m', '500m', '500m - 250m')
     if s3 is not None:
