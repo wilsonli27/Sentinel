@@ -1,4 +1,4 @@
-# Toward Global Tillage Classification from Sentinel Imagery Using a Dual-Head Fully Convolutional Network
+# Tillage Classification from Sentinel Imagery Using a Dual-Head Fully Convolutional Network
 
 Code for a Fully Convolutional Network (ResNet-50 U-Net with a segmentation head and a
 patch-level regression head, Focal Tversky loss) that learns a rule-based tillage proxy and
